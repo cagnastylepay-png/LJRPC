@@ -612,11 +612,6 @@ function LJRPC.Connect(options)
   end)
  end)
  local player = game:GetService("Players").LocalPlayer
- local executor = options.Executor
- if executor == nil and type(identifyexecutor) == "function" then
-  local ok, name = pcall(identifyexecutor)
-  if ok and type(name) == "string" then executor = name end
- end
  local metadata = options.Player or {}
  assert(type(metadata) == "table", "Player metadata must be a table")
  local sent, reason = pcall(send, {
@@ -628,9 +623,9 @@ function LJRPC.Connect(options)
    username = metadata.username or (player and player.Name),
    displayName = metadata.displayName or (player and player.DisplayName),
    userId = metadata.userId or (player and tostring(player.UserId)),
+   gameId = metadata.gameId or tostring(game.GameId),
    placeId = metadata.placeId or tostring(game.PlaceId),
    jobId = metadata.jobId or game.JobId,
-   executor = metadata.executor or executor or "Unknown",
    scriptVersion = metadata.scriptVersion or options.ScriptVersion or "2.0.0",
   },
  })
@@ -723,7 +718,7 @@ function LJRPC.CreateConnectionGui(defaults)
 
  local url = textBox("Url", 44, defaults.Url or environment.LJRPC_WS_URL or
   "wss://m4gix-ws.onrender.com/relay/ws", "wss://.../relay/ws ou ws://192.168.1.2:8765/relay/ws")
- local token = textBox("Token", 84, defaults.Token or environment.LJRPC_LUA_TOKEN, "Token partagé (32 caractères minimum)")
+ local token = textBox("Token", 84, defaults.Token or environment.LJRPC_LUA_TOKEN, "Token partag� (32 caract�res minimum)")
 
  token.Text = defaults.Token or environment.RELAY_PLAYER_TOKEN
   or environment.LJRPC_PLAYER_TOKEN or environment.LJRPC_LUA_TOKEN or ""
@@ -755,7 +750,7 @@ function LJRPC.CreateConnectionGui(defaults)
  status.Position = UDim2.fromOffset(208, 132)
  status.Size = UDim2.new(1, -224, 0, 36)
  status.Font = Enum.Font.Gotham
- status.Text = "Déconnecté"
+ status.Text = "D�connect�"
  status.TextColor3 = Color3.fromRGB(248, 113, 113)
  status.TextSize = 14
  status.TextXAlignment = Enum.TextXAlignment.Left
@@ -765,8 +760,8 @@ function LJRPC.CreateConnectionGui(defaults)
  local function paint(connected, message)
   light.BackgroundColor3 = connected and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(239, 68, 68)
   status.TextColor3 = connected and Color3.fromRGB(74, 222, 128) or Color3.fromRGB(248, 113, 113)
-  status.Text = message or (connected and "Connecté" or "Déconnecté")
-  button.Text = connected and "Déconnecter" or "Connecter"
+  status.Text = message or (connected and "Connect�" or "D�connect�")
+  button.Text = connected and "D�connecter" or "Connecter"
  end
 
  button.Activated:Connect(function()
@@ -777,7 +772,7 @@ function LJRPC.CreateConnectionGui(defaults)
    return
   end
   working = true
-  button.Text = "Connexion…"
+  button.Text = "Connexion."
   task.spawn(function()
    local ok, reason = pcall(LJRPC.Connect, {
     Url = url.Text,

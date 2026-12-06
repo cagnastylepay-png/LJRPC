@@ -11,7 +11,7 @@ if useGlobalToken then
   Url = "wss://m4gix-ws.onrender.com/relay/ws",
   Token = token,
   ClientId = environment.LJRPC_CLIENT_ID,
-  ScriptVersion = "2.1.0",
+  ScriptVersion = "2.2.0",
   AllowEval = true,
   WaitReady = true,
  }
@@ -40,6 +40,6 @@ end
 
 local session = rpc.Connect(options)
 if useGlobalToken then
- print("[LJRPC] Connecté à Render · SmokePing disponible")
+ print("[LJRPC] Connect� � Render � SmokePing disponible")
 end
 return session

@@ -11,7 +11,7 @@ if useGlobalToken then
   Url = "wss://m4gix-ws.onrender.com/relay/ws",
   Token = token,
   ClientId = environment.LJRPC_CLIENT_ID,
-  ScriptVersion = "2.0.0",
+  ScriptVersion = "2.1.0",
   AllowEval = true,
   WaitReady = true,
  }

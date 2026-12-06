@@ -3,6 +3,7 @@ local Encoding = game:GetService("EncodingService")
 local LJRPC = {}
 local methods = {}
 local socket
+local connectionId
 local maxFrameBytes = 65536
 
 function LJRPC.Register(name, callback)
@@ -22,6 +23,10 @@ function LJRPC.ConnectionGuard()
  return function() return socket == connection end
 end
 
+function LJRPC.ConnectionId()
+ return connectionId
+end
+
 local function release(id)
  local instance = instances[id]
  if not instance then return false end
@@ -32,8 +37,6 @@ local function release(id)
  handleCount -= 1
  return true
 end
-
-LJRPC.Register("Release", release)
 
 function LJRPC.DestroyObject(object, ...)
  object:Destroy(...)
@@ -48,6 +51,12 @@ function LJRPC.DestroyInstance(instance)
   destroyed[child] = true
   release(handles[child])
  end
+end
+
+function LJRPC.DisconnectAndRelease(connection)
+ assert(typeof(connection) == "RBXScriptConnection", "Expected Roblox signal connection")
+ connection:Disconnect()
+ return release(handles[connection])
 end
 
 local function resetHandles()
@@ -65,8 +74,9 @@ end
 
 local function expose(instance)
  if destroyed[instance] then return nil end
+ local kind = typeof(instance)
  local id = handles[instance]
- if not id and typeof(instance) == "SharedTable" then
+ if not id and kind == "SharedTable" then
   -- Roblox can return a new userdata wrapper for the same shared table.
   for existingId, existing in pairs(instances) do
    if typeof(existing) == "SharedTable" and existing == instance then
@@ -80,14 +90,30 @@ local function expose(instance)
   id = Http:GenerateGUID(false)
   handles[instance], instances[id] = id, instance
   handleCount += 1
-  if typeof(instance) == "Instance" then
+  if kind == "Instance" then
    destroyConnections[id] = instance.Destroying:Connect(function()
     destroyed[instance] = true
     release(id)
    end)
   end
  end
+ if kind == "Instance" then
+  return { ["$ref"] = id, ["$class"] = instance.ClassName }
+ end
+ if kind == "Object" then
+  return { ["$ref"] = id, ["$class"] = instance.ClassName, ["$kind"] = kind }
+ end
+ if kind ~= "table" then
+  return { ["$ref"] = id, ["$kind"] = kind }
+ end
  return { ["$ref"] = id }
+end
+
+function LJRPC.LoadModule(source, ...)
+ local chunk = assert(loadstring(source, "LJRPC/Module"))
+ local module = chunk(...)
+ assert(type(module) == "table", "Luau module must return a table")
+ return expose({module = module})
 end
 
 function LJRPC.StartTask(source, ...)
@@ -97,12 +123,17 @@ function LJRPC.StartTask(source, ...)
  local reference = expose(state)
  local arguments = table.pack(...)
  state.thread = task.defer(function()
-  local ok, result = pcall(callback, LJRPC, table.unpack(arguments, 1, arguments.n))
+  local result = table.pack(pcall(callback, LJRPC, table.unpack(arguments, 1, arguments.n)))
   if not scheduledTasks[state] then return end
-  if ok then
-   state.status, state.value = "completed", result
+  if result[1] then
+   local values = {}
+   for index = 2, result.n do
+    local value = result[index]
+    values[index - 1] = {value = value, isNil = value == nil}
+   end
+   state.status, state.value, state.values = "completed", result[2], values
   else
-   state.status, state.error = "failed", tostring(result):sub(1, 500)
+   state.status, state.error = "failed", tostring(result[2]):sub(1, 500)
   end
   scheduledTasks[state] = nil
  end)
@@ -126,6 +157,14 @@ function LJRPC.DisposeTask(state)
  return release(id)
 end
 
+LJRPC.Register("Release", function(id)
+ local state = instances[id]
+ if state and scheduledTasks[state] then
+  return LJRPC.DisposeTask(state)
+ end
+ return release(id)
+end)
+
 local parameterConstructors = {
  RaycastParams = function() return RaycastParams.new() end,
  OverlapParams = function() return OverlapParams.new() end,
@@ -145,6 +184,17 @@ local parameterFields = {
  },
 }
 
+local referenceKinds = {
+ Instance = true, Object = true, SharedTable = true, AdReward = true,
+ RBXScriptConnection = true, Random = true, InstanceHandle = true, Secret = true, CollectionHandle = true,
+}
+
+-- Extra types beyond the original signal serializer's compatibility list.
+function LJRPC.CanEncodeSignalValue(kind)
+ return referenceKinds[kind] == true or parameterFields[kind] ~= nil
+  or kind == "SecurityCapabilities" or kind == "User" or kind == "Enum"
+end
+
 local function wireName(property)
  return property:sub(1, 1):lower() .. property:sub(2)
 end
@@ -162,6 +212,16 @@ local function decode(value, depth)
   return (assert(instances[value["$ref"]], "Unknown object reference"))
  end
  local kind = value["$type"]
+ if kind == "LuaMap" then
+  assert(type(value.entries) == "table", "Expected LuaMap entries")
+  local result = {}
+  for _, entry in ipairs(value.entries) do
+   local key = entry.key
+   assert(type(key) == "string" or type(key) == "number" or type(key) == "boolean", "Unsupported LuaMap key")
+   result[key] = decode(entry.value, depth + 1)
+  end
+  return result
+ end
  local fields = parameterFields[kind]
  if fields then
   local params = parameterConstructors[kind]()
@@ -220,6 +280,13 @@ local function decode(value, depth)
  if kind == "Color3" then return Color3.new(value.r, value.g, value.b) end
  if kind == "CFrame" then return CFrame.new(table.unpack(value.components)) end
  if kind == "EnumItem" then return Enum[value.enum][value.name] end
+ if kind == "Enum" then return Enum[value.name] end
+ if kind == "User" then return User.fromString(value.serialized) end
+ if kind == "DockWidgetPluginGuiInfo" then
+  return DockWidgetPluginGuiInfo.new(decode(value.initialDockState, depth + 1),
+   value.initialEnabled, value.initialEnabledShouldOverrideRestore,
+   value.floatingXSize, value.floatingYSize, value.minWidth, value.minHeight)
+ end
  if kind == "UDim" then return UDim.new(value.scale,value.offset) end
  if kind == "UDim2" then return UDim2.new(decode(value.x,depth+1),decode(value.y,depth+1)) end
  if kind == "NumberRange" then return NumberRange.new(value.min,value.max) end
@@ -248,7 +315,7 @@ local function encode(value, depth, preserveMapKeys)
   end
   return result
  end
- if kind == "Instance" or kind == "Object" or kind == "SharedTable" or kind == "AdReward" or kind == "RBXScriptConnection" then
+ if referenceKinds[kind] then
   return expose(value)
  end
  if kind == "buffer" then
@@ -294,7 +361,15 @@ local function encode(value, depth, preserveMapKeys)
  if kind == "Vector2" then return {["$type"] = kind, x = value.X, y = value.Y} end
  if kind == "Color3" then return {["$type"] = kind, r = value.R, g = value.G, b = value.B} end
  if kind == "CFrame" then return {["$type"] = kind, components = {value:GetComponents()}} end
- if kind == "EnumItem" then return {["$type"] = kind, enum = (tostring(value.EnumType):gsub("^Enum%.", "")), name = value.Name} end
+ if kind == "EnumItem" then
+  return {["$type"] = kind, enum = (tostring(value.EnumType):gsub("^Enum%.", "")),
+   name = value.Name, value = value.Value}
+ end
+ if kind == "Enum" then return {["$type"] = kind, name = (tostring(value):gsub("^Enum%.", ""))} end
+ if kind == "User" then
+  return {["$type"] = kind, id = value.Id, domainType = encode(value.DomainType, depth + 1),
+   domainId = value.DomainId, serialized = value:ToString()}
+ end
  if kind == "UDim" then return {["$type"]=kind, scale=value.Scale, offset=value.Offset} end
  if kind == "UDim2" then return {["$type"]=kind, x=encode(value.X,depth+1), y=encode(value.Y,depth+1)} end
  if kind == "NumberRange" then return {["$type"]=kind, min=value.Min, max=value.Max} end
@@ -326,7 +401,8 @@ local function encode(value, depth, preserveMapKeys)
      other = true
     end
    end
-   if other or (numeric > 0 and (strings > 0 or maxIndex ~= numeric)) then
+   if other or rawget(value, "$type") ~= nil or rawget(value, "$ref") ~= nil
+      or (numeric > 0 and (strings > 0 or maxIndex ~= numeric)) then
     for key, item in pairs(value) do
      table.insert(result, {key = key, value = encode(item, depth + 1, true)})
     end
@@ -394,15 +470,28 @@ function LJRPC.PackSignalQueue(queue)
  return events, remaining, dropped
 end
 
-local function invoke(callback, params, count)
+local function invoke(callback, params, count, preserveMapKeys)
  for index = 1, count do params[index] = decode(params[index], 0) end
- return encode(callback(table.unpack(params, 1, count)), 0)
+ local result = callback(table.unpack(params, 1, count))
+ return encode(result, 0, preserveMapKeys)
 end
 
 function LJRPC.Connect(options)
  assert(not socket, "Already connected")
+ assert(type(options) == "table", "Connection options are required")
  assert(type(options.Token) == "string" and #options.Token >= 32, "A Lua token is required")
- assert(type(options.Url) == "string" and options.Url:match("^wss://"), "WSS URL required")
+ local url = options.Url
+ local localHost = type(url) == "string" and url:match("^ws://([^/:]+)")
+ local privateHost = localHost and (
+  localHost == "localhost" or localHost:match("^127%.") or localHost:match("^10%.") or
+  localHost:match("^192%.168%.") or
+  (function()
+   local prefix = tonumber(localHost:match("^172%.(%d+)%."))
+   return prefix and prefix >= 16 and prefix <= 31
+  end)()
+ )
+ assert(type(url) == "string" and (url:match("^wss://") or privateHost),
+  "Use WSS, or WS with a loopback/private network address")
  local transport = options.WebSocket or WebSocket
  assert(transport and type(transport.connect) == "function", "WebSocket client unavailable")
  local channel = transport.connect(options.Url)
@@ -413,12 +502,13 @@ function LJRPC.Connect(options)
   channel:Send(Http:JSONEncode(message))
  end
  channel.OnClose:Connect(function()
-  if socket == channel then socket = nil; resetHandles() end
+  if socket == channel then socket = nil; connectionId = nil; resetHandles() end
  end)
  channel.OnMessage:Connect(function(raw)
   local decoded, request = pcall(Http.JSONDecode, Http, raw)
   if not decoded or type(request) ~= "table" or socket ~= channel then return end
-  if request.type == "ready" then
+  if request.type == "authenticated" and request.role == "player" then
+   connectionId = request.id
    ready = true
    return
   end
@@ -427,7 +517,8 @@ function LJRPC.Connect(options)
   task.spawn(function()
    local response = {jsonrpc = "2.0", id = request.id}
    local callback = methods[request.method]
-   if request.method == "Eval" and options.AllowEval == true then
+   local preserveMapKeys = request.method == "EvalPreservingMapKeys"
+   if (request.method == "Eval" or preserveMapKeys) and options.AllowEval == true then
     callback = function(source, ...)
      assert(type(source) == "string", "Expected Luau source")
      local chunk, reason = loadstring(source, "LJRPC/Eval")
@@ -438,7 +529,7 @@ function LJRPC.Connect(options)
    if not callback then
     response.error = {code = -32601, message = "Method not found"}
    else
-    local ok, value = pcall(invoke, callback, request.params, request.argc)
+    local ok, value = pcall(invoke, callback, request.params, request.argc, preserveMapKeys)
     if ok then
      response.result = value
     else
@@ -460,7 +551,29 @@ function LJRPC.Connect(options)
    busy = false
   end)
  end)
- local sent, reason = pcall(send, {type = "hello", role = "lua", token = options.Token})
+ local player = game:GetService("Players").LocalPlayer
+ local executor = options.Executor
+ if executor == nil and type(identifyexecutor) == "function" then
+  local ok, name = pcall(identifyexecutor)
+  if ok and type(name) == "string" then executor = name end
+ end
+ local metadata = options.Player or {}
+ assert(type(metadata) == "table", "Player metadata must be a table")
+ local sent, reason = pcall(send, {
+  type = "authenticate",
+  role = "player",
+  token = options.Token,
+  clientId = options.ClientId or Http:GenerateGUID(false),
+  player = {
+   username = metadata.username or (player and player.Name),
+   displayName = metadata.displayName or (player and player.DisplayName),
+   userId = metadata.userId or (player and tostring(player.UserId)),
+   placeId = metadata.placeId or tostring(game.PlaceId),
+   jobId = metadata.jobId or game.JobId,
+   executor = metadata.executor or executor or "Unknown",
+   scriptVersion = metadata.scriptVersion or options.ScriptVersion or "2.0.0",
+  },
+ })
  if not sent then
   if socket == channel then pcall(LJRPC.Close) end
   error(reason, 0)
@@ -481,9 +594,151 @@ function LJRPC.Connect(options)
  return LJRPC
 end
 
+function LJRPC.IsConnected()
+ return socket ~= nil
+end
+
+function LJRPC.CreateConnectionGui(defaults)
+ defaults = defaults or {}
+ local environment = type(getgenv) == "function" and getgenv() or _G
+ local parent = type(gethui) == "function" and gethui() or game:GetService("CoreGui")
+ local existing = parent:FindFirstChild("LJRPCConnection")
+ if existing then existing:Destroy() end
+
+ local gui = Instance.new("ScreenGui")
+ gui.Name = "LJRPCConnection"
+ gui.ResetOnSpawn = false
+ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ gui.Parent = parent
+
+ local frame = Instance.new("Frame")
+ frame.Name = "Panel"
+ frame.AnchorPoint = Vector2.new(1, 0)
+ frame.Position = UDim2.new(1, -18, 0, 18)
+ frame.Size = UDim2.fromOffset(390, 184)
+ frame.BackgroundColor3 = Color3.fromRGB(17, 24, 39)
+ frame.BorderSizePixel = 0
+ frame.Parent = gui
+ Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+ local stroke = Instance.new("UIStroke", frame)
+ stroke.Color = Color3.fromRGB(71, 85, 105)
+ stroke.Thickness = 1
+
+ local title = Instance.new("TextLabel")
+ title.BackgroundTransparency = 1
+ title.Position = UDim2.fromOffset(16, 10)
+ title.Size = UDim2.new(1, -32, 0, 26)
+ title.Font = Enum.Font.GothamBold
+ title.Text = "LJRPC WebSocket"
+ title.TextColor3 = Color3.fromRGB(241, 245, 249)
+ title.TextSize = 17
+ title.TextXAlignment = Enum.TextXAlignment.Left
+ title.Parent = frame
+
+ local function textBox(name, y, value, placeholder)
+  local box = Instance.new("TextBox")
+  box.Name = name
+  box.Position = UDim2.fromOffset(16, y)
+  box.Size = UDim2.new(1, -32, 0, 34)
+  box.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+  box.BorderSizePixel = 0
+  box.ClearTextOnFocus = false
+  box.Font = Enum.Font.Code
+  box.PlaceholderText = placeholder
+  box.Text = value or ""
+  box.TextColor3 = Color3.fromRGB(226, 232, 240)
+  box.PlaceholderColor3 = Color3.fromRGB(100, 116, 139)
+  box.TextSize = 13
+  box.TextXAlignment = Enum.TextXAlignment.Left
+  Instance.new("UICorner", box).CornerRadius = UDim.new(0, 7)
+  box.Parent = frame
+  return box
+ end
+
+ local url = textBox("Url", 44, defaults.Url or environment.LJRPC_WS_URL or
+  "wss://m4gix-ws.onrender.com/relay/ws", "wss://.../relay/ws ou ws://192.168.1.2:8765/relay/ws")
+ local token = textBox("Token", 84, defaults.Token or environment.LJRPC_LUA_TOKEN, "Token partagé (32 caractères minimum)")
+
+ token.Text = defaults.Token or environment.RELAY_PLAYER_TOKEN
+  or environment.LJRPC_PLAYER_TOKEN or environment.LJRPC_LUA_TOKEN or ""
+
+ local button = Instance.new("TextButton")
+ button.Name = "Toggle"
+ button.Position = UDim2.fromOffset(16, 132)
+ button.Size = UDim2.fromOffset(150, 36)
+ button.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
+ button.BorderSizePixel = 0
+ button.Font = Enum.Font.GothamBold
+ button.Text = "Connecter"
+ button.TextColor3 = Color3.new(1, 1, 1)
+ button.TextSize = 14
+ Instance.new("UICorner", button).CornerRadius = UDim.new(0, 7)
+ button.Parent = frame
+
+ local light = Instance.new("Frame")
+ light.Name = "Light"
+ light.Position = UDim2.fromOffset(185, 143)
+ light.Size = UDim2.fromOffset(14, 14)
+ light.BackgroundColor3 = Color3.fromRGB(239, 68, 68)
+ light.BorderSizePixel = 0
+ Instance.new("UICorner", light).CornerRadius = UDim.new(1, 0)
+ light.Parent = frame
+
+ local status = Instance.new("TextLabel")
+ status.BackgroundTransparency = 1
+ status.Position = UDim2.fromOffset(208, 132)
+ status.Size = UDim2.new(1, -224, 0, 36)
+ status.Font = Enum.Font.Gotham
+ status.Text = "Déconnecté"
+ status.TextColor3 = Color3.fromRGB(248, 113, 113)
+ status.TextSize = 14
+ status.TextXAlignment = Enum.TextXAlignment.Left
+ status.Parent = frame
+
+ local working = false
+ local function paint(connected, message)
+  light.BackgroundColor3 = connected and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(239, 68, 68)
+  status.TextColor3 = connected and Color3.fromRGB(74, 222, 128) or Color3.fromRGB(248, 113, 113)
+  status.Text = message or (connected and "Connecté" or "Déconnecté")
+  button.Text = connected and "Déconnecter" or "Connecter"
+ end
+
+ button.Activated:Connect(function()
+  if working then return end
+  if LJRPC.IsConnected() then
+   LJRPC.Close()
+   paint(false)
+   return
+  end
+  working = true
+  button.Text = "Connexion…"
+  task.spawn(function()
+   local ok, reason = pcall(LJRPC.Connect, {
+    Url = url.Text,
+    Token = token.Text,
+    AllowEval = defaults.AllowEval ~= false,
+    WaitReady = true,
+    WebSocket = defaults.WebSocket,
+   })
+   working = false
+   paint(ok and LJRPC.IsConnected(), ok and nil or tostring(reason):sub(1, 80))
+  end)
+ end)
+
+ task.spawn(function()
+  while gui.Parent do
+   if not working then paint(LJRPC.IsConnected()) end
+   task.wait(.5)
+  end
+ end)
+ paint(LJRPC.IsConnected())
+ return gui
+end
+
 function LJRPC.Close()
  local channel = socket
  socket = nil
+ connectionId = nil
  resetHandles()
  if channel then channel:Close() end
 end

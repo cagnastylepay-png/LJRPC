@@ -4,6 +4,9 @@ local LJRPC = {}
 local methods = {}
 local socket
 local connectionId
+local notificationSender
+local consoleEnvironment
+local previousConsole
 local maxFrameBytes = 65536
 
 function LJRPC.Register(name, callback)
@@ -415,6 +418,53 @@ local function encode(value, depth, preserveMapKeys)
  return value
 end
 
+function LJRPC.Notify(method, ...)
+ assert(type(method) == "string" and method:match("^[%w_.-]+$"), "Invalid notification method")
+ assert(notificationSender ~= nil, "LJRPC is disconnected")
+ local values = table.pack(...)
+ local params = {}
+ for index = 1, values.n do
+  local value = values[index]
+  if value == nil then
+   params[index] = "nil"
+  else
+   local ok, encoded = pcall(encode, value, 0, true)
+   params[index] = ok and encoded or tostring(value)
+  end
+ end
+ notificationSender(method, params, values.n)
+end
+
+local Console = {}
+
+function Console.Log(...)
+ LJRPC.Notify("Console.Log", ...)
+end
+
+function Console.Info(...)
+ LJRPC.Notify("Console.Info", ...)
+end
+
+function Console.Warning(...)
+ LJRPC.Notify("Console.Warning", ...)
+end
+
+Console.Warn = Console.Warning
+
+function Console.Error(...)
+ LJRPC.Notify("Console.Error", ...)
+end
+
+LJRPC.Console = Console
+
+local function detachConsole()
+ if consoleEnvironment and consoleEnvironment.Console == Console then
+  consoleEnvironment.Console = previousConsole
+ end
+ consoleEnvironment = nil
+ previousConsole = nil
+end
+
 -- Validate one event argument independently so malformed data cannot discard a batch.
 function LJRPC.EncodeSignalTable(value)
  local ok, wire = pcall(function()
@@ -501,8 +551,18 @@ function LJRPC.Connect(options)
  local function send(message)
   channel:Send(Http:JSONEncode(message))
  end
+ notificationSender = function(method, params, count)
+  if socket ~= channel then error("LJRPC is disconnected", 0) end
+  send({jsonrpc = "2.0", method = method, params = params, argc = count})
+ end
  channel.OnClose:Connect(function()
-  if socket == channel then socket = nil; connectionId = nil; resetHandles() end
+  if socket == channel then
+   socket = nil
+   connectionId = nil
+   notificationSender = nil
+   detachConsole()
+   resetHandles()
+  end
  end)
  channel.OnMessage:Connect(function(raw)
   local decoded, request = pcall(Http.JSONDecode, Http, raw)
@@ -590,6 +650,12 @@ function LJRPC.Connect(options)
    pcall(LJRPC.Close)
    error("LJRPC: Render did not acknowledge the Lua session", 0)
   end
+ end
+ if options.ExposeConsole ~= false then
+  local environment = type(getgenv) == "function" and getgenv() or _G
+  previousConsole = environment.Console
+  consoleEnvironment = environment
+  environment.Console = Console
  end
  return LJRPC
 end
@@ -739,6 +805,8 @@ function LJRPC.Close()
  local channel = socket
  socket = nil
  connectionId = nil
+ notificationSender = nil
+ detachConsole()
  resetHandles()
  if channel then channel:Close() end
 end
